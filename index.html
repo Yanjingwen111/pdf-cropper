@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF 自动裁白边</title>
+  <style>
+    :root {
+      --bg1: #eff6ff;
+      --bg2: #f0fdf4;
+      --card: #ffffff;
+      --text: #0f172a;
+      --muted: #64748b;
+      --line: #dbeafe;
+      --accent: #0369a1;
+      --accent2: #0ea5e9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      padding: 24px;
+      font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+      color: var(--text);
+      background: linear-gradient(120deg, var(--bg1), var(--bg2));
+    }
+    .wrap {
+      max-width: 920px;
+      margin: 0 auto;
+      background: var(--card);
+      border: 1px solid #e2e8f0;
+      border-radius: 14px;
+      box-shadow: 0 10px 28px rgba(2, 6, 23, 0.08);
+      padding: 18px;
+    }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .desc { margin: 0 0 14px; color: var(--muted); font-size: 14px; }
+    .drop-zone {
+      border: 2px dashed var(--line);
+      background: #f8fbff;
+      border-radius: 12px;
+      min-height: 180px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 20px;
+      cursor: pointer;
+      transition: all .18s ease;
+      user-select: none;
+    }
+    .drop-zone.dragover {
+      border-color: var(--accent2);
+      background: #eef8ff;
+      transform: translateY(-1px);
+    }
+    .drop-title { font-size: 18px; margin-bottom: 8px; }
+    .drop-sub { color: var(--muted); font-size: 13px; }
+    #log {
+      margin-top: 14px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid #e2e8f0;
+      background: #f8fafc;
+      white-space: pre-wrap;
+      max-height: 340px;
+      overflow: auto;
+      font-size: 12px;
+      line-height: 1.45;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    .tip { margin-top: 10px; color: var(--muted); font-size: 13px; }
+    #fileInput { display: none; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>PDF 自动裁白边</h1>
+    <p class="desc">默认高精度检测 + 最小留白（0pt）。拖入 PDF 后自动裁剪并自动下载。输入输出均为 PDF，页面分辨率不变。</p>
+
+    <div id="dropZone" class="drop-zone">
+      <div>
+        <div class="drop-title">拖入 PDF 到这里</div>
+        <div class="drop-sub">或点击此区域选择文件</div>
+      </div>
+    </div>
+    <input id="fileInput" type="file" accept="application/pdf" />
+
+    <div class="tip">固定参数：优先 scale=4（失败自动降级到 3/2）、threshold=245、padding=0pt</div>
+    <div id="log">日志：</div>
+  </main>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.9.179/pdf.min.js"></script>
+  <script src="https://unpkg.com/pdf-lib@1.17.1/dist/pdf-lib.min.js"></script>
+  <script>
+    const SCALE_CANDIDATES = [4, 3, 2];
+    const THRESHOLD = 245;
+    const PADDING_PT = 0;
+
+    const dropZone = document.getElementById('dropZone');
+    const fileInput = document.getElementById('fileInput');
+    const logEl = document.getElementById('log');
+
+    if (window.pdfjsLib) {
+      pdfjsLib.GlobalWorkerOptions.workerSrc =
+        'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.9.179/pdf.worker.min.js';
+    }
+
+    function log(...args) {
+      const text = args.map(v => typeof v === 'object' ? JSON.stringify(v) : String(v)).join(' ');
+      logEl.textContent += '\n' + text;
+      logEl.scrollTop = logEl.scrollHeight;
+      console.log(...args);
+    }
+
+    dropZone.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      const f = fileInput.files && fileInput.files[0];
+      if (f) handleFile(f);
+    }, { passive: true });
+
+    ['dragenter', 'dragover'].forEach(type => {
+      dropZone.addEventListener(type, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.add('dragover');
+      });
+    });
+
+    ['dragleave', 'drop'].forEach(type => {
+      dropZone.addEventListener(type, (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        dropZone.classList.remove('dragover');
+      });
+    });
+
+    dropZone.addEventListener('drop', (e) => {
+      const files = e.dataTransfer && e.dataTransfer.files;
+      if (!files || !files.length) return;
+      const f = files[0];
+      handleFile(f);
+    });
+
+    async function handleFile(file) {
+      if (!file || !/\.pdf$/i.test(file.name)) {
+        log('仅支持 PDF 文件。');
+        return;
+      }
+
+      try {
+        log('\n收到文件：', file.name, '大小=', Math.round(file.size / 1024), 'KB');
+        const rawBuffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(rawBuffer);
+        const header = readPdfHeader(bytes);
+        log('文件头：', header || '(不可见)');
+        if (!header.startsWith('%PDF-')) {
+          throw new Error('不是有效 PDF（缺少 %PDF- 头）');
+        }
+
+        const resultBytes = await cropPdfWhiteMargins(rawBuffer);
+        const blob = new Blob([resultBytes], { type: 'application/pdf' });
+        autoDownload(blob, file.name.replace(/\.pdf$/i, '') + '_cropped.pdf');
+        log('处理完成，已自动下载。');
+      } catch (err) {
+        console.error(err);
+        log('处理失败：', err && err.message ? err.message : String(err));
+      }
+    }
+
+    async function cropPdfWhiteMargins(rawBuffer) {
+      let lastErr = null;
+
+      for (const scale of SCALE_CANDIDATES) {
+        try {
+          log('尝试参数：scale=', scale, 'threshold=', THRESHOLD, 'padding=', PADDING_PT);
+          return await cropAtScale(rawBuffer, scale, THRESHOLD, PADDING_PT);
+        } catch (err) {
+          lastErr = err;
+          log('scale=', scale, '失败：', err && err.message ? err.message : String(err));
+        }
+      }
+
+      throw lastErr || new Error('裁剪失败');
+    }
+
+    async function cropAtScale(rawBuffer, scale, threshold, padding) {
+      const renderBytes = new Uint8Array(rawBuffer.slice(0));
+      const editBytes = new Uint8Array(rawBuffer.slice(0));
+
+      const renderDoc = await pdfjsLib.getDocument({ data: renderBytes }).promise;
+      const editDoc = await PDFLib.PDFDocument.load(editBytes, { ignoreEncryption: true });
+      const editPages = editDoc.getPages();
+      if (renderDoc.numPages !== editPages.length) {
+        throw new Error('页面数不一致');
+      }
+
+      log('总页数：', renderDoc.numPages);
+
+      for (let i = 0; i < renderDoc.numPages; i++) {
+        const pageNo = i + 1;
+        const renderPage = await renderDoc.getPage(pageNo);
+        const viewport = renderPage.getViewport({ scale, rotation: 0 });
+
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.floor(viewport.width));
+        canvas.height = Math.max(1, Math.floor(viewport.height));
+
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        await renderPage.render({ canvasContext: ctx, viewport }).promise;
+
+        const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const bbox = computeContentBBox(img, threshold);
+        if (!bbox) {
+          log('第', pageNo, '页：无有效内容，跳过');
+          continue;
+        }
+
+        const xPt = bbox.left / scale;
+        const yTopPt = bbox.top / scale;
+        const wPt = (bbox.right - bbox.left + 1) / scale;
+        const hPt = (bbox.bottom - bbox.top + 1) / scale;
+        const pageW = viewport.width / scale;
+        const pageH = viewport.height / scale;
+        const yPt = pageH - (yTopPt + hPt);
+
+        const left = clamp(xPt - padding, 0, pageW - 1);
+        const bottom = clamp(yPt - padding, 0, pageH - 1);
+        const right = clamp(xPt + wPt + padding, left + 1, pageW);
+        const top = clamp(yPt + hPt + padding, bottom + 1, pageH);
+        const cropW = right - left;
+        const cropH = top - bottom;
+
+        const p = editPages[i];
+        p.setCropBox(left, bottom, cropW, cropH);
+        p.setMediaBox(left, bottom, cropW, cropH);
+        p.setTrimBox(left, bottom, cropW, cropH);
+        p.setBleedBox(left, bottom, cropW, cropH);
+        p.setArtBox(left, bottom, cropW, cropH);
+
+        log('第', pageNo, '页裁剪：', {
+          left: round2(left), bottom: round2(bottom), width: round2(cropW), height: round2(cropH)
+        });
+      }
+
+      return await editDoc.save();
+    }
+
+    function computeContentBBox(imageData, threshold) {
+      const data = imageData.data;
+      const w = imageData.width;
+      const h = imageData.height;
+      let left = w;
+      let top = h;
+      let right = -1;
+      let bottom = -1;
+
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          const idx = (y * w + x) * 4;
+          const a = data[idx + 3];
+          if (a === 0) continue;
+          const brightness = (data[idx] + data[idx + 1] + data[idx + 2]) / 3;
+          if (brightness < threshold) {
+            if (x < left) left = x;
+            if (y < top) top = y;
+            if (x > right) right = x;
+            if (y > bottom) bottom = y;
+          }
+        }
+      }
+
+      if (right < 0 || bottom < 0) return null;
+      return { left, top, right, bottom };
+    }
+
+    function autoDownload(blob, filename) {
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 8000);
+    }
+
+    function readPdfHeader(bytes) {
+      const max = Math.min(1024, bytes.length);
+      let s = '';
+      for (let i = 0; i < max; i++) {
+        const c = bytes[i];
+        if (c >= 32 && c <= 126) s += String.fromCharCode(c);
+      }
+      const idx = s.indexOf('%PDF-');
+      return idx >= 0 ? s.slice(idx, idx + 16) : '';
+    }
+
+    function clamp(n, min, max) {
+      return Math.max(min, Math.min(max, n));
+    }
+
+    function round2(n) {
+      return Math.round(n * 100) / 100;
+    }
+  </script>
+</body>
+</html>
